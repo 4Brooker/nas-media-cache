@@ -1,0 +1,680 @@
+#!/usr/bin/env python3
+"""Keep chosen NAS folders available offline, with edits saved locally and uploaded later.
+
+An rclone mount with a full local cache takes the place of the NFS mount (the NFS share itself
+moves to a hidden path, see nas-offline-setup.sh). Saving a file finishes immediately; rclone
+uploads it SYNC after the last change. Offline folders are loaded into the cache and kept there.
+
+Usage: nas-offline [status] [--rescan]   cache use, pending uploads, offline folders
+       nas-offline sync [-g]             load offline folders now (-g: progress window)
+       nas-offline install               install/update and start the mount and the sync timer
+       nas-offline uninstall             stop and remove them
+Settings: ~/.config/nas-offline.conf (see nas-offline.conf.example).
+"""
+import calendar
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+CONF = CONFIG_HOME / "nas-offline.conf"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "nas-offline/state.json"
+UNIT_DIR = CONFIG_HOME / "systemd/user"
+UNIT_MOUNT, UNIT_SYNC = "nas-offline-mount.service", "nas-offline-sync.service"
+UNIT_TIMER = "nas-offline-sync.timer"
+
+IMAGES = set("jpg jpeg png gif bmp tif tiff webp heic heif avif dng cr2 cr3 nef arw orf rw2 raf pef srw".split())
+SKIP_DIRS = {"@eaDir", "#recycle", "#snapshot", "lost+found"}  # NAS system folders
+
+SETTINGS = {
+    "MOUNT": "",                       # where the NAS appears (the old NFS mount point)
+    "SOURCE": "",                      # the NFS mount underneath (hidden path)
+    "CACHE_DIR": "~/.cache/nas-offline",
+    "CACHE_MAX": "40G",                # size (40G) or percentage of the disk (25%)
+    "CACHE_MIN_FREE": "10%",           # always leave this much of the disk free
+    "BROWSE_RESERVE": "10%",           # part of CACHE_MAX kept for files outside offline folders
+    "SYNC": "5m",                      # upload delay after the last edit, and refresh interval
+    "BANDWIDTH": "50%",                # limit for loading offline folders (as nas-prefetch -b)
+}
+
+MONTH_NAMES = [
+    ("jan", "january", "januari"), ("feb", "february", "februari"), ("mar", "mrt", "march", "maart"),
+    ("apr", "april"), ("may", "mei"), ("jun", "june", "juni"), ("jul", "july", "juli"),
+    ("aug", "august", "augustus"), ("sep", "sept", "september"), ("oct", "okt", "october", "oktober"),
+    ("nov", "november"), ("dec", "december"),
+]
+MONTHS = {name: i for i, names in enumerate(MONTH_NAMES, 1) for name in names}
+NAME_DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[_ T](\d{2})-(\d{2})-(\d{2}))?(?=[_ .T-])")
+
+
+class ConfigError(Exception):
+    pass
+
+
+def die(msg):
+    print(f"nas-offline: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+# ---------------------------------------------------------------- parsing
+
+def parse_size(text, total=None):
+    """'40G', '500M', '1.5T', '1234' (bytes); '25%' of `total`."""
+    t = text.strip().upper().replace(" ", "")
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)%", t)
+    if m and total is not None and 0 < float(m[1]) <= 100:
+        return int(total * float(m[1]) / 100)
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMGT]?)(?:I?B)?", t)
+    if not m:
+        raise ConfigError(f"invalid size '{text}': use e.g. 40G, 500M" + (" or 25%" if total else ""))
+    return int(float(m[1]) * 1024 ** ("KMGT".index(m[2]) + 1 if m[2] else 0))
+
+
+def parse_duration(text):
+    m = re.fullmatch(r"(\d+)(s|m|h)", text.strip().lower())
+    if not m or int(m[1]) == 0:
+        raise ConfigError(f"invalid interval '{text}': use e.g. 30s, 5m or 1h")
+    return int(m[1]) * {"s": 1, "m": 60, "h": 3600}[m[2]]
+
+
+def parse_date(text, end):
+    """2025, 2025-12, 2025-12-03, dec-25, dec-2025 (also Dutch month names). A year or month means
+    its first day for FROM (end=False) and its last day for TO (end=True)."""
+    t = text.strip().lower()
+    day = None
+    m = re.fullmatch(r"(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?", t)
+    if m:
+        year, month, day = int(m[1]), m[2] and int(m[2]), m[3] and int(m[3])
+    else:
+        m = re.fullmatch(r"([a-z]+)[-/ ]?(\d{2}|\d{4})", t)
+        if not m or m[1] not in MONTHS:
+            raise ConfigError(f"invalid date '{text}': use e.g. 2025, 2025-12, 2025-12-03 or dec-25")
+        year, month = int(m[2]), MONTHS[m[1]]
+        year += 2000 if year < 100 else 0
+    try:
+        if not month:
+            return dt.date(year, 12, 31) if end else dt.date(year, 1, 1)
+        if not day:
+            return dt.date(year, month, calendar.monthrange(year, month)[1] if end else 1)
+        return dt.date(year, month, day)
+    except ValueError:
+        raise ConfigError(f"invalid date '{text}'") from None
+
+
+def months_ago(today, n):
+    y, m = divmod(today.year * 12 + today.month - 1 - n, 12)
+    return dt.date(y, m + 1, min(today.day, calendar.monthrange(y, m + 1)[1]))
+
+
+def parse_folder(path, options, where):
+    folder = {"path": path.strip("/"), "from": None, "to": None, "last": None, "newest": None,
+              "photos_only": False}
+    try:
+        for opt in options:
+            parse_option(folder, opt, where)
+    except ConfigError as e:
+        msg = str(e)
+        raise ConfigError(msg if msg.startswith(where) else f"{where}: {msg}") from None
+    if folder["last"] and (folder["from"] or folder["to"]):
+        raise ConfigError(f"{where}: use LAST or FROM/TO, not both")
+    if folder["from"] and folder["to"] and folder["from"] > folder["to"]:
+        raise ConfigError(f"{where}: FROM is after TO")
+    return folder
+
+
+def parse_option(folder, opt, where):
+    key, sep, value = opt.partition("=")
+    key = key.upper()
+    if not sep or not value:
+        raise ConfigError(f"{where}: expected KEY=VALUE, got '{opt}'")
+    if key == "FROM":
+        folder["from"] = parse_date(value, end=False)
+    elif key == "TO":
+        folder["to"] = parse_date(value, end=True)
+    elif key == "LAST":
+        m = re.fullmatch(r"(\d+)([dwmy])", value.strip().lower())
+        if not m or int(m[1]) == 0:
+            raise ConfigError(f"{where}: invalid LAST '{value}': use e.g. 30d, 8w, 12m or 2y")
+        folder["last"] = (int(m[1]), m[2])
+    elif key == "NEWEST":
+        folder["newest"] = parse_size(value)
+    elif key == "PHOTOS_ONLY":
+        if value.lower() not in ("yes", "no", "true", "false", "1", "0"):
+            raise ConfigError(f"{where}: PHOTOS_ONLY must be yes or no")
+        folder["photos_only"] = value.lower() in ("yes", "true", "1")
+    else:
+        raise ConfigError(f"{where}: unknown option '{key}' (FROM, TO, LAST, NEWEST, PHOTOS_ONLY)")
+
+
+def date_range(folder, today=None):
+    """(first, last) dates of a folder's range; None means open."""
+    if folder["last"]:
+        today = today or dt.date.today()
+        n, unit = folder["last"]
+        if unit == "m":
+            start = months_ago(today, n)
+        elif unit == "y":
+            start = months_ago(today, 12 * n)
+        else:
+            start = today - dt.timedelta(days=n * (7 if unit == "w" else 1))
+        return start, None
+    return folder["from"], folder["to"]
+
+
+def describe(folder):
+    parts = []
+    start, end = folder["from"], folder["to"]
+    fmt = lambda d, last: (f"{d.year}" if (d.month, d.day) == ((12, 31) if last else (1, 1))
+                           else d.strftime("%b %Y") if d.day == (calendar.monthrange(d.year, d.month)[1]
+                                                                 if last else 1)
+                           else d.isoformat())
+    if folder["last"]:
+        n, unit = folder["last"]
+        word = {"d": "day", "w": "week", "m": "month", "y": "year"}[unit]
+        parts.append(f"last {n} {word}{'s' if n > 1 else ''}")
+    elif start and end:
+        parts.append(f"{fmt(start, False)} – {fmt(end, True)}")
+    elif start:
+        parts.append(f"from {fmt(start, False)}")
+    elif end:
+        parts.append(f"up to {fmt(end, True)}")
+    if folder["newest"]:
+        parts.append(f"newest {human(folder['newest'])}")
+    if folder["photos_only"]:
+        parts.append("photos only")
+    return ", ".join(parts) or "everything"
+
+
+def load_config():
+    if not CONF.exists():
+        die(f"no settings yet: copy nas-offline.conf.example to {CONF} and edit it")
+    cfg, folders = dict(SETTINGS), []
+    try:
+        for n, line in enumerate(CONF.read_text().splitlines(), 1):
+            where = f"{CONF}:{n}"
+            try:
+                words = shlex.split(line, comments=True)
+            except ValueError as e:
+                raise ConfigError(f"{where}: {e}") from None
+            if not words:
+                continue
+            if words[0] == "offline":
+                if len(words) < 2:
+                    raise ConfigError(f"{where}: offline needs a folder")
+                folders.append(parse_folder(words[1], words[2:], where))
+            elif len(words) == 1 and "=" in words[0]:
+                key, _, value = words[0].partition("=")
+                if key not in SETTINGS:
+                    raise ConfigError(f"{where}: unknown setting '{key}'")
+                cfg[key] = value
+            else:
+                raise ConfigError(f"{where}: expected SETTING=value or offline \"folder\" [options]")
+        for key in ("MOUNT", "SOURCE"):
+            if not cfg[key].startswith("/"):
+                raise ConfigError(f"{key} must be set to an absolute path in {CONF}")
+            cfg[key] = cfg[key].rstrip("/")
+        cfg["CACHE_DIR"] = os.path.expanduser(cfg["CACHE_DIR"]).rstrip("/")
+        cfg["sync_s"] = parse_duration(cfg["SYNC"])
+        Path(cfg["CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
+        st = os.statvfs(cfg["CACHE_DIR"])
+        cfg["disk_total"] = st.f_blocks * st.f_frsize
+        cfg["disk_free"] = st.f_bavail * st.f_frsize
+        cfg["max"] = parse_size(cfg["CACHE_MAX"], cfg["disk_total"])
+        cfg["min_free"] = parse_size(cfg["CACHE_MIN_FREE"], cfg["disk_total"])
+        cfg["reserve"] = parse_size(cfg["BROWSE_RESERVE"], cfg["max"])
+        mount_rel = cfg["MOUNT"].lstrip("/")
+        for folder in folders:
+            if folder["path"] == mount_rel or folder["path"].startswith(mount_rel + "/"):
+                folder["path"] = folder["path"][len(mount_rel) + 1:]  # given as a full path
+    except ConfigError as e:
+        die(str(e))
+    cfg["folders"] = folders
+    return cfg
+
+
+# ---------------------------------------------------------------- the cache
+
+def meta_path(cfg, rel):
+    # rclone keeps one JSON file per cached file: CACHE_DIR/vfsMeta/local/<source path>/<file>
+    return Path(cfg["CACHE_DIR"], "vfsMeta", "local", cfg["SOURCE"].lstrip("/"), rel)
+
+
+def cache_state(cfg, rel, size):
+    """'cached' (complete, or changed and waiting for upload), 'partial' or 'missing'."""
+    try:
+        meta = json.loads(meta_path(cfg, rel).read_text())
+    except (OSError, ValueError):
+        return "missing"
+    if meta.get("Dirty"):
+        return "cached"
+    if meta.get("Size") != size:
+        return "missing"  # changed on the NAS: rclone fetches it again
+    covered, pos = 0, 0
+    for r in sorted(meta.get("Rs") or [], key=lambda r: r["Pos"]):
+        start, stop = max(r["Pos"], pos), r["Pos"] + r["Size"]
+        if stop > start:
+            covered += stop - start
+            pos = stop
+    return "cached" if covered >= size else "partial" if covered else "missing"
+
+
+def cache_usage(cfg):
+    total = 0
+    for root, _, names in os.walk(Path(cfg["CACHE_DIR"], "vfs")):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def pending_uploads(cfg):
+    """(files, bytes) changed locally and not yet uploaded."""
+    count = size = 0
+    for root, _, names in os.walk(Path(cfg["CACHE_DIR"], "vfsMeta")):
+        for name in names:
+            try:
+                meta = json.loads(Path(root, name).read_text())
+            except (OSError, ValueError):
+                continue
+            if meta.get("Dirty"):
+                count += 1
+                size += meta.get("Size") or 0
+    return count, size
+
+
+def mount_type(path):
+    try:
+        with open("/proc/self/mounts") as f:
+            found = None
+            for line in f:
+                fields = line.split()
+                target = re.sub(r"\\([0-7]{3})", lambda o: chr(int(o.group(1), 8)), fields[1])
+                if target == path:
+                    found = fields[2]  # the last mount on a path is the visible one
+            return found
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------- choosing files
+
+def scan_folder(cfg, folder, today=None):
+    """Files in an offline folder, newest first: [rel path, size, sort key]."""
+    start, end = date_range(folder, today)
+    dated = bool(start or end)
+    root = os.path.join(cfg["SOURCE"], folder["path"])
+    found = []
+
+    def walk(d):
+        try:
+            entries = list(os.scandir(d))
+        except OSError as e:
+            print(f"nas-offline: cannot read {d}: {e.strerror}", file=sys.stderr)
+            return
+        for e in entries:
+            if e.name.startswith(".") or e.name in SKIP_DIRS:
+                continue
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    # Year folders outside the range are skipped without listing them
+                    if dated and re.fullmatch(r"\d{4}", e.name):
+                        year = int(e.name)
+                        if (start and year < start.year) or (end and year > end.year):
+                            continue
+                    walk(e.path)
+                    continue
+                if not e.is_file(follow_symlinks=False):
+                    continue
+                if folder["photos_only"] and e.name.rpartition(".")[2].lower() not in IMAGES:
+                    continue
+                m = NAME_DATE.match(e.name)
+                day = None
+                if m:
+                    try:
+                        day = dt.date(int(m[1]), int(m[2]), int(m[3]))
+                    except ValueError:
+                        pass
+                if dated and (day is None or (start and day < start) or (end and day > end)):
+                    continue  # files without a date in the name are left out of date ranges
+                st = e.stat(follow_symlinks=False)
+                key = (f"{m[1]}-{m[2]}-{m[3]}_{m[4] or '00'}-{m[5] or '00'}-{m[6] or '00'}" if day
+                       else time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(st.st_mtime)))
+                found.append([os.path.relpath(e.path, cfg["SOURCE"]), st.st_size, key])
+            except OSError:
+                continue
+
+    if not os.path.isdir(root):
+        print(f"nas-offline: offline folder not found: {folder['path']}", file=sys.stderr)
+        return found
+    walk(root)
+    found.sort(key=lambda f: (f[2], f[0]), reverse=True)
+    if folder["newest"]:
+        kept, total = [], 0
+        for f in found:
+            if total + f[1] > folder["newest"]:
+                break
+            kept.append(f)
+            total += f[1]
+        found = kept
+    return found
+
+
+def make_plan(cfg, usage):
+    """Choose the files to keep offline: newest first, as many as fit in the budget."""
+    # Space the cache may use: its limit, and what the disk allows while keeping CACHE_MIN_FREE
+    room = min(cfg["max"], usage + cfg["disk_free"] - cfg["min_free"])
+    budget = max(room - cfg["reserve"], 0)
+    scans = [scan_folder(cfg, folder) for folder in cfg["folders"]]
+    files = {}
+    for scan in scans:
+        for rel, size, key in scan:
+            files[rel] = (size, key)
+    chosen, total, cut = set(), 0, None
+    for rel, (size, key) in sorted(files.items(), key=lambda kv: (kv[1][1], kv[0]), reverse=True):
+        if total + size > budget:
+            cut = key
+            break
+        chosen.add(rel)
+        total += size
+    folders = []
+    for folder, scan in zip(cfg["folders"], scans):
+        kept = [f for f in scan if f[0] in chosen]
+        folders.append({
+            "path": folder["path"], "label": describe(folder),
+            "files": len(scan), "bytes": sum(f[1] for f in scan),
+            "kept": kept, "kept_bytes": sum(f[1] for f in kept),
+            "oldest_kept": kept[-1][2][:10] if kept else None,
+        })
+    return {"time": time.time(), "config": config_hash(cfg), "budget": budget, "room": room,
+            "wanted_bytes": sum(s for s, _ in files.values()), "chosen_bytes": total,
+            "cut": cut, "folders": folders,
+            "chosen": sorted(([rel, *files[rel]] for rel in chosen), key=lambda f: f[2], reverse=True)}
+
+
+def config_hash(cfg):
+    keys = ("MOUNT", "SOURCE", "CACHE_DIR", "CACHE_MAX", "CACHE_MIN_FREE", "BROWSE_RESERVE")
+    text = json.dumps([[cfg[k] for k in keys], cfg["folders"], dt.date.today().isoformat()], default=str)
+    return hashlib.sha1(text.encode()).hexdigest()
+
+
+def save_plan(plan):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(plan))
+    tmp.replace(STATE)
+
+
+def load_plan(cfg):
+    try:
+        plan = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return None
+    return plan if plan.get("config") == config_hash(cfg) else None
+
+
+# ---------------------------------------------------------------- commands
+
+def require_mount(cfg):
+    if mount_type(cfg["MOUNT"]) != "fuse.rclone":
+        die(f"the offline cache is not mounted at {cfg['MOUNT']}: run nas-offline install, "
+            f"or see journalctl --user -u {UNIT_MOUNT}")
+
+
+def cmd_sync(cfg, gui):
+    require_mount(cfg)
+    lock = open(Path(cfg["CACHE_DIR"], ".sync.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("A sync is already running.")
+        return
+    plan = make_plan(cfg, cache_usage(cfg))
+    save_plan(plan)
+    report_plan(cfg, plan, live=False)
+
+    missing = [f for f in plan["chosen"] if cache_state(cfg, f[0], f[1]) != "cached"]
+    if missing:
+        prefetch = shutil.which("nas-prefetch") or str(Path(__file__).resolve().with_name("nas-prefetch"))
+        if not os.access(prefetch, os.X_OK):
+            die("nas-prefetch not found: install it next to nas-offline")
+        with tempfile.NamedTemporaryFile("wb", prefix="nas-offline-", delete=False) as lst:
+            for rel, _, _ in missing:  # newest first
+                lst.write(os.path.join(cfg["MOUNT"], rel).encode() + b"\0")
+        try:
+            subprocess.run([prefetch, "-f", lst.name, "-b", cfg["BANDWIDTH"], "-g" if gui else "-q",
+                            cfg["MOUNT"]], check=False)
+        finally:
+            os.unlink(lst.name)
+
+    # Mark the offline files as recently used, so rclone removes other files first when the cache
+    # is full. Only needed when it is getting full. Oldest first, so the newest end up safest.
+    usage = cache_usage(cfg)
+    free = os.statvfs(cfg["CACHE_DIR"])
+    free = free.f_bavail * free.f_frsize
+    if usage > 0.8 * cfg["max"] or free < cfg["min_free"] + cfg["reserve"]:
+        for rel, size, _ in reversed(plan["chosen"]):
+            if size and cache_state(cfg, rel, size) == "cached":
+                try:
+                    with open(os.path.join(cfg["MOUNT"], rel), "rb", buffering=0) as f:
+                        f.read(1)
+                except OSError:
+                    pass
+
+
+def report_plan(cfg, plan, live):
+    print(f"Offline folders (room {human(plan['budget'])}, {human(cfg['reserve'])} kept for browsing):")
+    if plan["room"] < cfg["max"]:
+        print(f"  The disk limits the cache to {human(max(plan['room'], 0))} instead of "
+              f"{human(cfg['max'])}, to keep {human(cfg['min_free'])} free (CACHE_MIN_FREE).")
+    width = max([len(f["path"]) for f in plan["folders"]] + [6])
+    for f in plan["folders"]:
+        files = f"{f['files']} file{'' if f['files'] == 1 else 's'}"
+        line = f"  {f['path'] or '/':<{width}}  {f['label']}: {files}, {human(f['bytes'])}"
+        if not f["kept"] and f["files"]:
+            line += "; does not fit, stays online"
+        elif f["kept_bytes"] < f["bytes"]:
+            line += (f"; newest {human(f['kept_bytes'])} kept" +
+                     (f" (back to {f['oldest_kept']})" if f["oldest_kept"] else ""))
+        if live and f["kept"]:
+            done = sum(s for rel, s, _ in f["kept"] if cache_state(cfg, rel, s) == "cached")
+            line += f"  ·  {100 * done // max(f['kept_bytes'], 1)}% offline"
+        print(line)
+    if not plan["folders"]:
+        print(f"  none yet: add lines like  offline \"Photos/2025\"  to {CONF}")
+    elif plan["cut"]:
+        print(f"  Not everything fits: {human(plan['wanted_bytes'])} wanted. Files from "
+              f"{plan['cut'][:10]} and older stay online. Raise CACHE_MAX or narrow a range.")
+    else:
+        print(f"  Total {human(plan['chosen_bytes'])}: fits.")
+
+
+def cmd_status(cfg, rescan):
+    mounted = mount_type(cfg["MOUNT"]) == "fuse.rclone"
+    timer = subprocess.run(["systemctl", "--user", "is-active", UNIT_TIMER],
+                           capture_output=True, text=True).stdout.strip()
+    usage = cache_usage(cfg)
+    count, size = pending_uploads(cfg)
+    print(f"{cfg['MOUNT']}: {'offline cache active' if mounted else 'NOT MOUNTED'}  "
+          f"(NAS: {cfg['SOURCE']}, sync every {cfg['SYNC']}, timer {timer or 'not installed'})")
+    print(f"Cache: {human(usage)} of {human(cfg['max'])}  ·  disk free {human(cfg['disk_free'])} "
+          f"(keeps at least {human(cfg['min_free'])})")
+    print(f"Waiting for upload: {count} file{'' if count == 1 else 's'} ({human(size)})" if count else "Waiting for upload: none")
+    plan = None if rescan else load_plan(cfg)
+    if plan is None:
+        print("Scanning offline folders...", flush=True)
+        plan = make_plan(cfg, usage)
+        save_plan(plan)
+    else:
+        age = int(time.time() - plan["time"]) // 60
+        print(f"(folder contents as of {age} min ago; --rescan to check now)")
+    report_plan(cfg, plan, live=True)
+
+
+def cmd_mount(cfg):
+    if mount_type(cfg["SOURCE"]) not in ("nfs", "nfs4"):
+        die(f"{cfg['SOURCE']} is not an NFS mount")
+    os.execvp("rclone", [
+        "rclone", "mount", cfg["SOURCE"], cfg["MOUNT"],
+        "--vfs-cache-mode", "full", "--cache-dir", cfg["CACHE_DIR"],
+        "--vfs-cache-max-size", f"{cfg['max']}B",
+        "--vfs-cache-min-free-space", f"{cfg['min_free']}B",
+        "--vfs-cache-max-age", "87600h",          # only size decides what is removed
+        "--vfs-cache-poll-interval", "1m",
+        "--vfs-write-back", cfg["SYNC"],          # upload this long after the last change
+        "--dir-cache-time", cfg["SYNC"],          # see changes made elsewhere after this long
+        "--vfs-fast-fingerprint",                 # don't read whole files over NFS to hash them
+        "--ignore-checksum",                      # ...nor after uploading them
+        "--vfs-read-ahead", "16M",
+    ])
+
+
+def cmd_wait_source(cfg):
+    """Wait until the NFS share is mounted (the automount is triggered by listing it)."""
+    for _ in range(120):
+        try:
+            os.listdir(cfg["SOURCE"])
+        except OSError:
+            pass
+        if mount_type(cfg["SOURCE"]) in ("nfs", "nfs4"):
+            return
+        time.sleep(5)
+    die(f"{cfg['SOURCE']} did not get mounted")
+
+
+def systemctl(*args, check=True):
+    return subprocess.run(["systemctl", "--user", *args], check=check)
+
+
+def cmd_install(cfg):
+    if not shutil.which("rclone"):
+        die("rclone is not installed")
+    kind = mount_type(cfg["SOURCE"])
+    if kind is None:
+        try:
+            os.listdir(cfg["SOURCE"])
+        except OSError:
+            pass
+        kind = mount_type(cfg["SOURCE"])
+    if kind not in ("nfs", "nfs4", "autofs"):
+        die(f"{cfg['SOURCE']} is not an NFS mount yet: run sudo ./nas-offline-setup.sh first")
+    if mount_type(cfg["MOUNT"]) in ("nfs", "nfs4", "autofs"):
+        die(f"{cfg['MOUNT']} is still the NFS mount: run sudo ./nas-offline-setup.sh first")
+    if not os.path.isdir(cfg["MOUNT"]) or not os.access(cfg["MOUNT"], os.W_OK):
+        die(f"{cfg['MOUNT']} must be a folder you own: run sudo ./nas-offline-setup.sh first")
+    exe = str(Path(__file__).resolve())
+    q = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+    UNIT_DIR.mkdir(parents=True, exist_ok=True)
+    (UNIT_DIR / UNIT_MOUNT).write_text(f"""\
+[Unit]
+Description=NAS offline cache at {cfg['MOUNT']}
+After=network-online.target
+
+[Service]
+Type=notify
+ExecStartPre={q(exe)} wait-source
+ExecStart={q(exe)} mount
+ExecStopPost=-/usr/bin/fusermount3 -uz {q(cfg['MOUNT'])}
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=default.target
+""")
+    (UNIT_DIR / UNIT_SYNC).write_text(f"""\
+[Unit]
+Description=NAS offline cache: load offline folders
+After={UNIT_MOUNT}
+
+[Service]
+Type=oneshot
+ExecStart={q(exe)} sync
+Nice=10
+IOSchedulingClass=idle
+""")
+    (UNIT_DIR / UNIT_TIMER).write_text(f"""\
+[Unit]
+Description=NAS offline cache: load offline folders every {cfg['SYNC']}
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec={cfg['SYNC']}
+
+[Install]
+WantedBy=timers.target
+""")
+    systemctl("daemon-reload")
+    systemctl("enable", UNIT_MOUNT, UNIT_TIMER)
+    # A running mount is restarted so new settings apply; that fails while files are open
+    if mount_type(cfg["MOUNT"]) == "fuse.rclone":
+        print(f"Restarting the mount so the settings apply (close XnView if this fails)...")
+        if systemctl("restart", UNIT_MOUNT, check=False).returncode:
+            die(f"restart failed: see journalctl --user -u {UNIT_MOUNT}")
+    elif systemctl("start", UNIT_MOUNT, check=False).returncode:
+        die(f"could not start the mount: see journalctl --user -u {UNIT_MOUNT}")
+    systemctl("restart", UNIT_TIMER)
+    print(f"Installed. {cfg['MOUNT']} now uses the offline cache; offline folders load every "
+          f"{cfg['SYNC']}.\nFirst load with a progress window: nas-offline sync -g")
+
+
+def cmd_uninstall(cfg):
+    count, size = pending_uploads(cfg)
+    if count:
+        die(f"{count} files ({human(size)}) are still waiting for upload; wait for them first")
+    systemctl("disable", "--now", UNIT_TIMER, UNIT_MOUNT, check=False)
+    for unit in (UNIT_MOUNT, UNIT_SYNC, UNIT_TIMER):
+        (UNIT_DIR / unit).unlink(missing_ok=True)
+    systemctl("daemon-reload")
+    print(f"Removed. The cache in {cfg['CACHE_DIR']} is kept; delete it to free the space.")
+
+
+def main(argv):
+    args = argv[1:]
+    if not args or args[0] == "--rescan":  # status is the default command
+        args = ["status"] + args
+    cmd, opts = args[0], set(args[1:])
+    allowed = {"status": {"--rescan"}, "sync": {"-g"}, "install": set(), "uninstall": set(),
+               "mount": set(), "wait-source": set(), "pending": set()}
+    if cmd in ("-h", "--help") or cmd not in allowed or not opts <= allowed[cmd]:
+        print(__doc__[__doc__.index("Usage:"):].strip())
+        sys.exit(0 if cmd in ("-h", "--help") else 1)
+    cfg = load_config()
+    if cmd == "status":
+        cmd_status(cfg, "--rescan" in opts)
+    elif cmd == "sync":
+        cmd_sync(cfg, "-g" in opts)
+    elif cmd == "install":
+        cmd_install(cfg)
+    elif cmd == "uninstall":
+        cmd_uninstall(cfg)
+    elif cmd == "mount":
+        cmd_mount(cfg)
+    elif cmd == "wait-source":
+        cmd_wait_source(cfg)
+    elif cmd == "pending":  # for nas-offline-setup.sh: exit status 1 if uploads are pending
+        count, size = pending_uploads(cfg)
+        print(f"{count} file{'' if count == 1 else 's'} ({human(size)}) waiting for upload")
+        sys.exit(1 if count else 0)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

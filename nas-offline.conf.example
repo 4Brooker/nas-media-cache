@@ -1,0 +1,28 @@
+# nas-offline settings: copy to ~/.config/nas-offline.conf
+# After changing CACHE_*, SYNC or the paths, run: nas-offline install
+# Changes to the offline folders apply at the next sync (every SYNC), or now with: nas-offline sync
+
+MOUNT=/mnt/nas                   # where the NAS appears (the old NFS mount point)
+SOURCE=/mnt/.nas-raw             # the NFS mount underneath (set up by nas-offline-setup.sh)
+#CACHE_DIR=~/.cache/nas-offline
+
+CACHE_MAX=40G          # most the cache may use: a size (40G) or a percentage of the disk (25%)
+CACHE_MIN_FREE=10%     # always leave this much of the disk free: a percentage or a size (20G)
+BROWSE_RESERVE=10%     # part of CACHE_MAX kept for browsing outside the offline folders
+SYNC=5m                # upload edits this long after the last change, and refresh this often
+BANDWIDTH=50%          # limit for loading offline folders: 50%, 5M, 40Mbit or off
+
+# Offline folders, one per line: offline "folder" [options]
+# The folder is relative to MOUNT (or a full path under it). Subfolders are included.
+#   FROM=  TO=     a date range: 2025, 2025-12, 2025-12-03, dec-25 or dec-2025 (Dutch names work too)
+#                  FROM takes the first day, TO the last day: FROM=dec-25 TO=jan-26 is 1 Dec - 31 Jan
+#   LAST=          a range that moves along: 30d, 8w, 12m or 2y up to today
+#   NEWEST=        only the newest part of the folder, e.g. 5G
+#   PHOTOS_ONLY=yes  skip videos and other files
+# Date ranges use the date at the start of the file name (2025-12-03_...); files without one are
+# left out. When everything does not fit, the newest files are kept.
+
+offline "Photos" LAST=12m
+#offline "Photos" FROM=dec-25 TO=jan-26
+#offline "Photos" FROM=2019 TO=2020 PHOTOS_ONLY=yes
+#offline "Work" NEWEST=5G

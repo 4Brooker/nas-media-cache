@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Pre-load photos/videos from an NFS (NAS) folder into the local disk cache (FS-Cache),
 # so viewing them afterwards (in XnView or any other viewer) runs at local-disk speed.
-# Requires the mount to be set up with nas-cache-setup.sh. Progress window needs zenity.
+# Requires the mount to be set up with nas-cache-setup.sh, or the offline cache of nas-offline.
+# Progress window needs zenity.
 #
-# Usage: nas-prefetch [-r] [-i] [-n N] [-b LIMIT] [-g] PATH...
+# Usage: nas-prefetch [-r] [-i] [-n N] [-b LIMIT] [-g|-q] [-f LIST] PATH...
 #   PATH      a folder, or a file (then its folder is used)
 #   -r        include subfolders
 #   -i        images only (skip videos)
 #   -n N      only the first N files (alphabetical)
 #   -b LIMIT  bandwidth limit: 50% (of the measured maximum), 5M (bytes/s), 40Mbit, or off
 #   -g        show a progress window (default when not started from a terminal)
+#   -q        quiet: no window and no progress line, only the start and end
+#   -f LIST   read these files (NUL-separated paths, in this order) instead of listing PATH
 # Defaults can be set in ~/.config/nas-prefetch.conf (see README).
 set -euo pipefail
 
@@ -25,19 +28,23 @@ conf=${XDG_CONFIG_HOME:-$HOME/.config}/nas-prefetch.conf
 # shellcheck source=/dev/null
 [[ -f $conf ]] && source "$conf"
 
-usage() { sed -n '6,13p' "$0"; exit 1; }
+usage() { sed -n '7,16p' "$0"; exit 1; }
 depth=(-maxdepth 1)
 exts="$IMAGES|$VIDEOS"
 limit=0
 gui=false
+quiet=false
+listfile=
 [[ -t 1 ]] || gui=true
-while getopts "rin:b:gh" opt; do
+while getopts "rin:b:gqf:h" opt; do
   case $opt in
     r) depth=() ;;
     i) exts="$IMAGES" ;;
     n) limit=$OPTARG ;;
     b) BANDWIDTH=$OPTARG ;;
-    g) gui=true ;;
+    g) gui=true quiet=false ;;
+    q) quiet=true gui=false ;;
+    f) listfile=$OPTARG ;;
     *) usage ;;
   esac
 done
@@ -75,6 +82,7 @@ human() { numfmt --to=iec --suffix=B --format='%.1f' "$1"; }
 mapfile -t dirs < <(for p in "$@"; do [[ -d $p ]] && echo "$p" || dirname "$p"; done | sort -u)
 
 for d in "${dirs[@]}"; do
+  [[ $(findmnt -no FSTYPE -T "$d") == fuse.rclone ]] && continue  # nas-offline's cache
   if ! findmnt -no FSTYPE,OPTIONS -T "$d" | grep -q '^nfs.*[ ,]fsc\(,\|$\)'; then
     echo "Warning: $d is not on an NFS mount with the disk cache (fsc); files will only be cached in RAM."
   fi
@@ -89,9 +97,14 @@ if $gui; then
 fi
 
 # "path<TAB>size" entries, sorted by path
+# ("path<TAB>size" entries in the given order with -f)
 mapfile -d '' entries < <(
-  find "${dirs[@]}" "${depth[@]}" -type f -regextype posix-extended -iregex ".*\.($exts)$" -printf '%p\t%s\0' |
-    sort -z | { if ((limit > 0)); then head -z -n "$limit"; else cat; fi; }
+  if [[ -n $listfile ]]; then
+    xargs -0 -r stat --printf '%n\t%s\0' -- < "$listfile" 2>/dev/null || true
+  else
+    find "${dirs[@]}" "${depth[@]}" -type f -regextype posix-extended -iregex ".*\.($exts)$" -printf '%p\t%s\0' |
+      sort -z
+  fi | { if ((limit > 0)); then head -z -n "$limit"; else cat; fi; }
 )
 
 declare -A size
@@ -338,7 +351,17 @@ status=$tmp/status pausefile=$tmp/paused infofile=$tmp/bandwidth readfile=$tmp/r
 echo 0 > "$pausefile"
 echo 0 > "$readfile"
 : > "$infofile"
-nfs_mount=$(findmnt -no FSTYPE,TARGET -T "${dirs[0]}" | awk '$1 ~ /^nfs/ { sub(/^[^ ]+ +/, ""); print }')
+# The NFS mount whose network counter is used; for nas-offline's rclone mount, the NFS mount
+# underneath it (its source)
+nfs_mount=
+case $(findmnt -no FSTYPE -T "${dirs[0]}") in
+  nfs*) nfs_mount=$(findmnt -no TARGET -T "${dirs[0]}") ;;
+  fuse.rclone)
+    src=$(findmnt -no SOURCE -T "${dirs[0]}")
+    if [[ $src == /* && $(findmnt -no FSTYPE -T "$src") == nfs* ]]; then
+      nfs_mount=$(findmnt -no TARGET -T "$src")
+    fi ;;
+esac
 
 # Bandwidth line for the progress text
 bandwidth_text() {
@@ -461,6 +484,9 @@ if $gui; then
     kill -CONT -- -"$job" 2>/dev/null || true
   done
   wait "$job" || true
+elif $quiet; then
+  echo "Prefetching $count files ($(human "$total")) from ${dirs[*]}..."
+  run > /dev/null
 else
   echo "Prefetching $count files ($(human "$total")) from ${dirs[*]}..."
   cols=$(tput cols 2>/dev/null || echo 80)
