@@ -67,7 +67,7 @@ Prefetching costs as much time and data as viewing the files once, so on a slow 
 By default prefetching uses at most 50% of the measured maximum speed, to leave room for other traffic (video calls, streaming, other people on the network). Use `-b off` for full speed, or set a different limit:
 
 - **A fixed rate**, e.g. `5M` (MiB/s), `500K` or `40Mbit`.
-- **A percentage**, e.g. `50%`. Prefetching first runs at full speed for 15 seconds or 10 files, whichever comes first, to measure the maximum speed. After that it is limited to that percentage of the measurement. The speed is measured from the NFS mount's network counter, so files that are already cached don't inflate it. If less than 1 MiB came over the network, the measurement starts over.
+- **A percentage**, e.g. `50%`. Prefetching first runs at full speed for 15 seconds or 10 files, whichever comes first, to measure the maximum speed. After that it is limited to that percentage of the measurement. The speed is measured from the NFS mount's network counter, so files that are already cached don't inflate it. If less than 1 MiB came over the network, the measurement starts over. The maximum speed is measured again every 20 minutes (`REMEASURE_MINUTES`), so a long prefetch follows changes in the connection, and a measurement taken at a bad moment (e.g. right after login) doesn't slow down the whole run. Each new measurement briefly runs at full speed again.
 
 The limit covers all files read at the same time together. The progress window shows the active limit. Measurements count other traffic on the same NAS mount too, such as browsing photos while it measures.
 
@@ -79,6 +79,7 @@ Defaults go in `~/.config/nas-prefetch.conf`. This is useful when prefetch is st
 BANDWIDTH=50%       # off, a percentage, or a fixed rate like 5M or 40Mbit
 MEASURE_SECONDS=15  # percentage limit: measure the maximum speed for this many seconds...
 MEASURE_FILES=10    # ...or this many files, whichever comes first
+REMEASURE_MINUTES=20  # percentage limit: measure again after this many minutes (0: only at the start)
 PARALLEL=4          # files read at the same time
 ```
 

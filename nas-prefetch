@@ -24,6 +24,7 @@ PARALLEL=4          # files read at the same time
 BANDWIDTH=50%       # off, a percentage (50%) or a fixed rate (5M = 5 MiB/s, 40Mbit)
 MEASURE_SECONDS=15  # percentage limit: measure the maximum speed for this many seconds...
 MEASURE_FILES=10    # ...or this many files, whichever comes first
+REMEASURE_MINUTES=20  # percentage limit: measure again after this many minutes (0: only at the start)
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/nas-prefetch.conf
 # shellcheck source=/dev/null
 [[ -f $conf ]] && source "$conf"
@@ -147,15 +148,18 @@ folder_of() {
 # and the number of bytes read so far to READFILE twice per second. Once per second it also
 # prints an empty entry (a lone NUL), so the progress display updates during large files.
 # Time while the process is stopped (Pause) or suspended is not counted.
-# When REMEASUREFILE appears (on Resume), percentage mode removes it and measures again.
+# When REMEASUREFILE appears (on Resume), percentage mode removes it and measures again. It also
+# measures again every REMEASURE_MINUTES of reading, so a measurement taken at a bad moment
+# does not hold for a whole long run.
 # Args: PARALLEL MODE(none|flat|pct) VALUE MEASURE_SECONDS MEASURE_FILES INFOFILE NFS_MOUNTPOINT
-#       READFILE REMEASUREFILE
+#       READFILE REMEASUREFILE REMEASURE_MINUTES
 READER=$(cat <<'PY'
 import os, re, sys, threading, time
 
 parallel, mode, value = int(sys.argv[1]), sys.argv[2], float(sys.argv[3])
 measure_s, measure_n = float(sys.argv[4]), int(sys.argv[5])
 infofile, mountpoint, readfile, remeasurefile = sys.argv[6], sys.argv[7], sys.argv[8], sys.argv[9]
+remeasure_s = float(sys.argv[10]) * 60
 CHUNK = 1 << 20
 
 files = sys.stdin.buffer.read().split(b"\0")
@@ -177,13 +181,19 @@ def info(text):
 
 
 def report():
-    tick = 0
+    global since_measured
+    tick, last = 0, time.monotonic()
     while True:
         write(readfile, str(nread))
+        now = time.monotonic()
+        since_measured += min(now - last, 1)  # skip time spent paused
+        last = now
         if os.path.exists(remeasurefile):
             os.remove(remeasurefile)
             if mode == "pct":
                 start_measuring()
+        elif mode == "pct" and 0 < remeasure_s <= since_measured and not measuring:
+            start_measuring()
         tick += 1
         if tick % 2 == 0:
             with lock:
@@ -296,19 +306,23 @@ def worker():
 
 
 measurement = 0  # number of the current measurement; an older one stops
+measuring = False  # a measurement is running
+since_measured = 0.0  # seconds of reading since the last measurement finished
 
 
 def start_measuring():
-    global measurement
+    global measurement, measuring
     with lock:
         measurement += 1
         number = measurement
+        measuring = True
     bucket.set(0)
     info("measuring")
     threading.Thread(target=measure, args=(number,), daemon=True).start()
 
 
 def measure(number):
+    global measuring, since_measured
     while True:
         net0, read0, files0, active, last = traffic(), nread, ndone, 0.0, time.monotonic()
         while active < measure_s and ndone - files0 < measure_n:
@@ -329,6 +343,7 @@ def measure(number):
             return
         bucket.set(limit)
         info(f"limit {limit:.0f} {top:.0f}")
+        measuring, since_measured = False, 0.0
 
 
 threading.Thread(target=report, daemon=True).start()
@@ -387,7 +402,7 @@ run() {
   local -a sample_t=() sample_done=() sample_paused=()
   printf '%s\0' "${files[@]}" |
     python3 -I -c "$READER" "$PARALLEL" "$bw_mode" "$bw_value" "$MEASURE_SECONDS" "$MEASURE_FILES" \
-      "$infofile" "$nfs_mount" "$readfile" "$remeasurefile" |
+      "$infofile" "$nfs_mount" "$readfile" "$remeasurefile" "$REMEASURE_MINUTES" |
     while IFS= read -r -d '' f; do
       # An empty entry is the reader's once-per-second tick, not a finished file
       if [[ -n $f ]]; then
