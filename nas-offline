@@ -14,6 +14,7 @@ Settings: ~/.config/nas-offline.conf (see nas-offline.conf.example).
 """
 import calendar
 import datetime as dt
+import errno
 import fcntl
 import hashlib
 import json
@@ -22,6 +23,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,7 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") /
 UNIT_DIR = CONFIG_HOME / "systemd/user"
 UNIT_MOUNT, UNIT_SYNC = "nas-offline-mount.service", "nas-offline-sync.service"
 UNIT_TIMER = "nas-offline-sync.timer"
+RC_SOCKET = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "nas-offline.sock"
 
 IMAGES = set("jpg jpeg png gif bmp tif tiff webp heic heif avif dng cr2 cr3 nef arw orf rw2 raf pef srw".split())
 SKIP_DIRS = {"@eaDir", "#recycle", "#snapshot", "lost+found"}  # NAS system folders
@@ -61,6 +64,10 @@ NAME_DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[_ T](\d{2})-(\d{2})-(\d{2}))
 
 class ConfigError(Exception):
     pass
+
+
+class SourceError(Exception):
+    """The NAS stopped answering while its folders were being read."""
 
 
 def die(msg):
@@ -357,6 +364,13 @@ def reachable(cfg, timeout=3):
 
 # ---------------------------------------------------------------- choosing files
 
+def check_lost(e):
+    """Raise SourceError unless the error is about this one file or folder (removed, no access).
+    With a softerr mount a lost connection gives errors, which must not look like missing files."""
+    if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.EPERM, errno.ESTALE):
+        raise SourceError(f"cannot read {e.filename}: {e.strerror}") from None
+
+
 def scan_folder(cfg, folder, today=None):
     """Files in an offline folder, newest first: [rel path, size, sort key]."""
     start, end = date_range(folder, today)
@@ -368,6 +382,7 @@ def scan_folder(cfg, folder, today=None):
         try:
             entries = list(os.scandir(d))
         except OSError as e:
+            check_lost(e)
             print(f"nas-offline: cannot read {d}: {e.strerror}", file=sys.stderr)
             return
         for e in entries:
@@ -399,10 +414,16 @@ def scan_folder(cfg, folder, today=None):
                 key = (f"{m[1]}-{m[2]}-{m[3]}_{m[4] or '00'}-{m[5] or '00'}-{m[6] or '00'}" if day
                        else time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(st.st_mtime)))
                 found.append([os.path.relpath(e.path, cfg["SOURCE"]), st.st_size, key])
-            except OSError:
+            except OSError as err:
+                check_lost(err)
                 continue
 
-    if not os.path.isdir(root):
+    try:
+        is_folder = stat.S_ISDIR(os.stat(root).st_mode)
+    except OSError as e:
+        check_lost(e)
+        is_folder = False
+    if not is_folder:
         print(f"nas-offline: offline folder not found: {folder['path']}", file=sys.stderr)
         return found
     walk(root)
@@ -471,6 +492,93 @@ def load_plan(cfg):
     return plan if plan.get("config") == config_hash(cfg) else None
 
 
+# ---------------------------------------------------------------- folder listings
+
+# rclone keeps folder listings until it is told to read them again (--dir-cache-time), so the
+# offline folders keep working while the NAS can't be reached. Each sync updates them:
+# - Folders with offline files: read again recursively. rclone replaces the old listing only once
+#   the new one is complete, so losing the connection halfway does no harm.
+# - The folders above those: a plain refresh drops the old listing first, so only when changed.
+# - All other folders: forgotten, so they are read again when next opened.
+
+def rc(command, **params):
+    """Run a remote control command in the running rclone mount; returns its result."""
+    args = [f"{k}={v}" for k, v in params.items()]
+    p = subprocess.run(["rclone", "rc", "--unix-socket", str(RC_SOCKET), command, *args],
+                       capture_output=True, text=True)
+    if p.returncode:
+        raise RuntimeError((p.stderr.strip().splitlines() or ["rclone rc failed"])[-1])
+    return json.loads(p.stdout or "{}")
+
+
+def split_folders(files):
+    """(offline, above): the topmost folders holding the files, and all folders above those."""
+    offline = []
+    for d in sorted({os.path.dirname(f) for f in files}):
+        if not any(top == "" or d == top or d.startswith(top + "/") for top in offline):
+            offline.append(d)
+    above = set() if "" in offline else {""}
+    for d in offline:
+        while d:
+            d = os.path.dirname(d)
+            above.add(d)
+    return offline, sorted(above)  # sorted: parents first
+
+
+def listing(path):
+    """Names in a folder, with size and time for files."""
+    found = {}
+    with os.scandir(path) as entries:
+        for e in entries:
+            if e.is_dir(follow_symlinks=False):
+                found[e.name] = None
+            elif e.is_file(follow_symlinks=False):
+                st = e.stat(follow_symlinks=False)
+                found[e.name] = (st.st_size, int(st.st_mtime))
+    return found
+
+
+def refresh_listings(cfg, plan):
+    offline, above = split_folders(f[0] for f in plan["chosen"])
+
+    def refresh(folder, **params):
+        if folder:
+            params["dir"] = folder
+        result = rc("vfs/refresh", **params).get("result", {})
+        for message in result.values():
+            if message != "OK":
+                print(f"nas-offline: cannot refresh {folder or '/'}: {message}", file=sys.stderr)
+
+    try:
+        forget = []
+        for folder in above:
+            source = listing(os.path.join(cfg["SOURCE"], folder))
+            if source != listing(os.path.join(cfg["MOUNT"], folder)):
+                refresh(folder)
+            for name, info in source.items():
+                other = os.path.join(folder, name)
+                if info is not None or other in offline or other in above:
+                    continue
+                # Forgetting a folder also drops the listing of the folder above it, which must
+                # stay. So forget its contents instead: that drops its own listing.
+                forget.append(("file", os.path.join(other, "-")))
+                try:
+                    with os.scandir(os.path.join(cfg["SOURCE"], other)) as entries:
+                        forget += [("dir", os.path.join(other, e.name)) for e in entries
+                                   if e.is_dir(follow_symlinks=False)]
+                except OSError as e:
+                    check_lost(e)
+        for i in range(0, len(forget), 500):
+            rc("vfs/forget", **{f"{kind}{n}": path for n, (kind, path) in enumerate(forget[i:i + 500])})
+        for folder in offline:
+            refresh(folder, recursive="true")
+    except RuntimeError as e:
+        print(f"nas-offline: cannot refresh the folder listings: {e} (after an update of "
+              f"nas-offline, run: nas-offline install)", file=sys.stderr)
+    except OSError as e:
+        raise SourceError(f"cannot read {e.filename}: {e.strerror}") from None
+
+
 # ---------------------------------------------------------------- commands
 
 def require_mount(cfg):
@@ -492,6 +600,7 @@ def cmd_sync(cfg, gui):
     plan = make_plan(cfg, cache_usage(cfg))
     save_plan(plan)
     report_plan(cfg, plan, live=False)
+    refresh_listings(cfg, plan)
 
     missing = [f for f in plan["chosen"] if cache_state(cfg, f[0], f[1]) != "cached"]
     if missing:
@@ -574,7 +683,12 @@ def cmd_status(cfg, rescan):
 def cmd_mount(cfg):
     if mount_type(cfg["SOURCE"]) not in ("nfs", "nfs4"):
         die(f"{cfg['SOURCE']} is not an NFS mount")
-    os.execvp("rclone", [
+    RC_SOCKET.unlink(missing_ok=True)  # left behind after a crash
+    os.execvp("rclone", mount_command(cfg))
+
+
+def mount_command(cfg):
+    return [
         "rclone", "mount", cfg["SOURCE"], cfg["MOUNT"],
         "--vfs-cache-mode", "full", "--cache-dir", cfg["CACHE_DIR"],
         "--vfs-cache-max-size", f"{cfg['max']}B",
@@ -582,11 +696,13 @@ def cmd_mount(cfg):
         "--vfs-cache-max-age", "87600h",          # only size decides what is removed
         "--vfs-cache-poll-interval", "1m",
         "--vfs-write-back", cfg["SYNC"],          # upload this long after the last change
-        "--dir-cache-time", cfg["SYNC"],          # see changes made elsewhere after this long
+        "--dir-cache-time", "87600h",             # each sync updates them, see refresh_listings
+        # For refresh_listings. No login needed: the socket is in a folder only this user can open
+        "--rc", "--rc-no-auth", "--rc-addr", f"unix://{RC_SOCKET}",
         "--vfs-fast-fingerprint",                 # don't read whole files over NFS to hash them
         "--ignore-checksum",                      # ...nor after uploading them
         "--vfs-read-ahead", "16M",
-    ])
+    ]
 
 
 def cmd_wait_source(cfg):
@@ -732,4 +848,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    try:
+        main(sys.argv)
+    except SourceError as e:
+        die(f"lost the connection to the NAS: {e}")

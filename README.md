@@ -151,7 +151,7 @@ Remove those folders from the snapshots (they only hold copies of NAS files), or
 
 Keep using the same folder as before (`/mnt/nas`) in XnView MP, your file manager and other programs. Never work in `/mnt/.nas-raw`: that bypasses the cache, and an edit there can be overwritten by a pending upload of the same file.
 
-- **Offline folders** open from the local disk, also without a connection to the NAS. Ratings, color labels, categories and other edits save instantly and are uploaded `SYNC` after the last change.
+- **Offline folders** open from the local disk, also when the connection to the NAS drops. Ratings, color labels, categories and other edits save instantly and are uploaded `SYNC` after the last change.
 - **Other folders on the NAS** are all there too and work the same way, except that a file is fetched from the NAS the first time you open it. It stays in the cache while there is room, and the least recently used ones are removed when the cache is full. Saving is instant here as well, and files waiting for upload are never removed.
 - **To keep another folder offline**, add an `offline` line to `~/.config/nas-offline.conf`. It is loaded at the next sync. `nas-offline status` shows whether everything fits; if not, raise `CACHE_MAX` and run `nas-offline install`.
 - **To view a folder quickly just once**, use **Open with → Prefetch folder** (see [XnView MP integration](#xnview-mp-integration)). It loads the folder into the cache without keeping it there permanently.
@@ -193,10 +193,12 @@ nas-offline uninstall    # remove the systemd units (refuses while uploads are p
 
 ### How it behaves
 
-- **Changes made on other devices** show up within `SYNC`. If a photo is changed on the NAS while your own edit of it is still waiting for upload, your upload wins.
+- **Changes made on other devices** show up at the next sync (every `SYNC`), or later if the NFS mount caches attributes for longer (`actimeo` in `/etc/fstab`, in seconds). If a photo is changed on the NAS while your own edit of it is still waiting for upload, your upload wins.
 - **Uploads are not bandwidth-limited.** rclone cannot limit uploads separately when the source is a local folder, and limiting everything would slow down browsing. Only edited files are uploaded.
 - **Offline files are kept by marking them as recently used.** rclone removes the least recently used files when the cache is full. When the cache is over 80% full, each sync reads one byte of every offline file, so other files are removed first. The `BROWSE_RESERVE` keeps the offline folders from taking the whole cache.
 - **Syncs only run while the NAS can be reached.** Before each sync, `nas-offline` connects to the NAS's NFS port (2049) and skips the run if there's no answer within 3 seconds. Without that, listing the offline folders would hang until the connection came back. The timer tries again `SYNC` later. Offline folders and pending uploads are unaffected: rclone keeps trying failed uploads itself.
+- **Folder listings are kept until the next successful sync.** Browsing offline folders therefore never waits for the NAS. Each sync refreshes the folders that hold offline files, and has the other folders read again when you next open them.
+- **If the connection drops while you browse other folders**, files that are not cached give an error after about 20 seconds (with `timeo=30`; NFS's default takes minutes) instead of freezing the program, because the NFS mount uses `softerr`. A folder opened during that time can look empty until the first sync after the connection is back. For a setup made before `softerr` was added, run `sudo ./nas-offline-setup.sh --softerr /mnt/nas` once.
 - **If the NAS can't be reached at login**, the mount waits up to 10 minutes and then retries every 30 seconds. Until it is up, the mount point is an empty folder.
 
 ### Undo

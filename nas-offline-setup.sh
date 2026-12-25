@@ -5,6 +5,10 @@
 #       Moves the NFS mount in /etc/fstab from MOUNTPOINT to a hidden path next to it
 #       (/mnt/nas -> /mnt/.nas-raw), and leaves MOUNTPOINT as an empty folder you own, where
 #       nas-offline mounts the cache. Paths stay the same for XnView and other programs.
+#       Also sets the softerr mount option (see --softerr).
+#   sudo ./nas-offline-setup.sh --softerr MOUNTPOINT
+#       For a setup made before this option was added: makes the NFS mount give an error after
+#       a while when the NAS can't be reached, instead of freezing programs until it is back.
 #   sudo ./nas-offline-setup.sh --drop-fscache MOUNTPOINT
 #       Once the offline folders are loaded: turns off the old FS-Cache (nas-cache-setup.sh) and
 #       deletes its files, as the offline cache replaces it.
@@ -14,11 +18,12 @@
 # Backup of /etc/fstab: /etc/fstab.bak-nas-offline
 set -euo pipefail
 
-usage() { sed -n '4,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 mode=setup
 case ${1:-} in
   --drop-fscache) mode=drop; shift ;;
   --undo) mode=undo; shift ;;
+  --softerr) mode=softerr; shift ;;
   -*) usage ;;
 esac
 [[ $# -eq 1 ]] || usage
@@ -37,6 +42,19 @@ fstab_move() {
   local tmp
   tmp=$(mktemp)
   awk -v from="$1" -v to="$2" '$1 !~ /^#/ && $2 == from { $2 = to } { print }' /etc/fstab > "$tmp"
+  cat "$tmp" > /etc/fstab
+  rm -f "$tmp"
+}
+# Removes the options in $2 (space-separated) from the fstab entry for $1 and adds option $3, if given
+fstab_options() {
+  local tmp
+  tmp=$(mktemp)
+  awk -v m="$1" -v drop=" $2 " -v add="${3:-}" '$1 !~ /^#/ && $2 == m {
+      n = split($4, o, ","); s = ""
+      for (i = 1; i <= n; i++) if (!index(drop, " " o[i] " ")) s = s (s == "" ? "" : ",") o[i]
+      if (add != "") s = s (s == "" ? "" : ",") add
+      $4 = (s == "" ? "defaults" : s)
+    } { print }' /etc/fstab > "$tmp"
   cat "$tmp" > /etc/fstab
   rm -f "$tmp"
 }
@@ -89,6 +107,7 @@ setup)
   release "$mnt"
   cp -n /etc/fstab /etc/fstab.bak-nas-offline
   fstab_move "$mnt" "$raw"
+  fstab_options "$raw" "hard soft softerr" softerr
   mkdir -p "$raw"
   activate "$raw"
 
@@ -113,14 +132,7 @@ drop)
   stop_offline
   release "$raw"
   cp -n /etc/fstab /etc/fstab.bak-nas-offline
-  tmp=$(mktemp)
-  awk -v m="$raw" '$1 !~ /^#/ && $2 == m {
-      n = split($4, o, ","); s = ""
-      for (i = 1; i <= n; i++) if (o[i] != "fsc") s = s (s == "" ? "" : ",") o[i]
-      $4 = s
-    } { print }' /etc/fstab > "$tmp"
-  cat "$tmp" > /etc/fstab
-  rm -f "$tmp"
+  fstab_options "$raw" fsc
   fstab_entry "$raw"
   activate "$raw"
   if systemctl list-unit-files cachefilesd.service > /dev/null 2>&1; then
@@ -143,6 +155,20 @@ drop)
   echo "Done."
   ;;
 
+softerr)
+  entry=$(fstab_entry "$raw")
+  [[ -n $entry ]] || { echo "No /etc/fstab entry for $raw: run the setup first"; exit 1; }
+  echo "== Setting softerr for $raw"
+  stop_offline
+  release "$raw"
+  cp -n /etc/fstab /etc/fstab.bak-nas-offline
+  fstab_options "$raw" "hard soft softerr" softerr
+  fstab_entry "$raw"
+  activate "$raw"
+  as_user systemctl --user start nas-offline-mount.service nas-offline-sync.timer
+  echo "Done."
+  ;;
+
 undo)
   entry=$(fstab_entry "$raw")
   [[ -n $entry ]] || { echo "No /etc/fstab entry for $raw: nothing to undo"; exit 1; }
@@ -156,6 +182,8 @@ undo)
   echo "== Moving the NFS mount back: $raw -> $mnt"
   release "$raw"
   fstab_move "$raw" "$mnt"
+  # Programs now save straight to the NAS: wait for it instead of failing a save halfway
+  fstab_options "$mnt" softerr
   rmdir "$raw" 2>/dev/null || true
   activate "$mnt"
   echo "Done. The offline cache files are still in the cache folder (default ~/.cache/nas-offline);"
