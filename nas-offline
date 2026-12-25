@@ -9,6 +9,7 @@ Usage: nas-offline [status] [--rescan]   cache use, pending uploads, offline fol
        nas-offline sync [-g]             load offline folders now (-g: progress window)
        nas-offline install               install/update and start the mount and the sync timer
        nas-offline uninstall             stop and remove them
+       nas-offline reachable             exit status 1 if the NAS can't be reached now
 Settings: ~/.config/nas-offline.conf (see nas-offline.conf.example).
 """
 import calendar
@@ -20,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -315,6 +317,44 @@ def mount_type(path):
         return None
 
 
+def nfs_server(cfg):
+    """(host, port) of the NFS server behind SOURCE: from the active mount, else from /etc/fstab."""
+    device = options = None
+    for table in ("/proc/self/mounts", "/etc/fstab"):
+        try:
+            with open(table) as f:
+                for line in f:
+                    fields = line.split()
+                    if len(fields) < 4 or fields[0].startswith("#") or not fields[2].startswith("nfs"):
+                        continue
+                    target = re.sub(r"\\([0-7]{3})", lambda o: chr(int(o.group(1), 8)), fields[1])
+                    if target.rstrip("/") == cfg["SOURCE"]:
+                        device, options = fields[0], fields[3]
+        except OSError:
+            continue
+        if device:
+            break
+    m = re.fullmatch(r"\[([^]]+)\]:.*|([^:]+):.*", device or "")
+    if not m:
+        return None
+    port = re.search(r"(?:^|,)port=(\d+)(?:,|$)", options)
+    port = int(port[1]) if port and int(port[1]) else 2049
+    return m[1] or m[2], port
+
+
+def reachable(cfg, timeout=3):
+    """Whether the NFS server answers within the timeout. Listing the share itself would hang
+    on a hard NFS mount while the NAS can't be reached."""
+    server = nfs_server(cfg)
+    if not server:
+        return True  # unknown server: don't block, let the sync find out itself
+    try:
+        socket.create_connection(server, timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
 # ---------------------------------------------------------------- choosing files
 
 def scan_folder(cfg, folder, today=None):
@@ -441,6 +481,8 @@ def require_mount(cfg):
 
 def cmd_sync(cfg, gui):
     require_mount(cfg)
+    if not reachable(cfg):
+        die("the NAS can't be reached; offline folders are loaded once it is back")
     lock = open(Path(cfg["CACHE_DIR"], ".sync.lock"), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -607,6 +649,8 @@ After={UNIT_MOUNT}
 
 [Service]
 Type=oneshot
+# Skip this run while the NAS can't be reached (listing it would hang); the timer tries again
+ExecCondition={q(exe)} reachable
 ExecStart={q(exe)} sync
 Nice=10
 IOSchedulingClass=idle
@@ -653,11 +697,15 @@ def main(argv):
         args = ["status"] + args
     cmd, opts = args[0], set(args[1:])
     allowed = {"status": {"--rescan"}, "sync": {"-g"}, "install": set(), "uninstall": set(),
-               "mount": set(), "wait-source": set(), "pending": set()}
+               "mount": set(), "wait-source": set(), "pending": set(), "reachable": set()}
     if cmd in ("-h", "--help") or cmd not in allowed or not opts <= allowed[cmd]:
         print(__doc__[__doc__.index("Usage:"):].strip())
         sys.exit(0 if cmd in ("-h", "--help") else 1)
-    cfg = load_config()
+    try:
+        cfg = load_config()
+    except SystemExit:
+        # A broken config must fail the sync service, not skip it: 255 fails an ExecCondition
+        sys.exit(255 if cmd == "reachable" else 1)
     if cmd == "status":
         cmd_status(cfg, "--rescan" in opts)
     elif cmd == "sync":
@@ -670,6 +718,13 @@ def main(argv):
         cmd_mount(cfg)
     elif cmd == "wait-source":
         cmd_wait_source(cfg)
+    elif cmd == "reachable":  # for the sync service's ExecCondition: exit status 1 skips the run
+        server = nfs_server(cfg)
+        if reachable(cfg):
+            print(f"The NAS ({server[0] if server else 'unknown address'}) can be reached.")
+        else:
+            print(f"The NAS ({server[0]}:{server[1]}) can't be reached.")
+            sys.exit(1)
     elif cmd == "pending":  # for nas-offline-setup.sh: exit status 1 if uploads are pending
         count, size = pending_uploads(cfg)
         print(f"{count} file{'' if count == 1 else 's'} ({human(size)}) waiting for upload")

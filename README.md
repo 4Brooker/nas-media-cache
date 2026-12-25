@@ -126,7 +126,7 @@ nas-offline install                     # starts the mount and the sync timer
 nas-offline sync -g                     # first load of the offline folders, with a progress window
 ```
 
-`nas-offline install` adds three systemd user units: the mount (`nas-offline-mount.service`), which starts at login once the NAS is reachable, and a timer that loads the offline folders every `SYNC`. Run `install` again after changing `CACHE_*`, `SYNC` or the paths.
+`nas-offline install` adds three systemd user units: the mount (`nas-offline-mount.service`), which starts at login once the NAS is reachable, and a timer that loads the offline folders every `SYNC`, skipping runs while the NAS can't be reached. Run `install` again after changing `CACHE_*`, `SYNC` or the paths.
 
 ### Coming from the FS-Cache setup
 
@@ -187,6 +187,7 @@ offline "Work" NEWEST=5G                          # the newest 5 GB
 nas-offline              # status: cache use, files waiting for upload, how much of each folder is offline
 nas-offline --rescan     # the same, after listing the folders again
 nas-offline sync [-g]    # load the offline folders now (-g: progress window)
+nas-offline reachable    # whether the NAS can be reached now (exit status 1 if not)
 nas-offline uninstall    # remove the systemd units (refuses while uploads are pending)
 ```
 
@@ -195,6 +196,7 @@ nas-offline uninstall    # remove the systemd units (refuses while uploads are p
 - **Changes made on other devices** show up within `SYNC`. If a photo is changed on the NAS while your own edit of it is still waiting for upload, your upload wins.
 - **Uploads are not bandwidth-limited.** rclone cannot limit uploads separately when the source is a local folder, and limiting everything would slow down browsing. Only edited files are uploaded.
 - **Offline files are kept by marking them as recently used.** rclone removes the least recently used files when the cache is full. When the cache is over 80% full, each sync reads one byte of every offline file, so other files are removed first. The `BROWSE_RESERVE` keeps the offline folders from taking the whole cache.
+- **Syncs only run while the NAS can be reached.** Before each sync, `nas-offline` connects to the NAS's NFS port (2049) and skips the run if there's no answer within 3 seconds. Without that, listing the offline folders would hang until the connection came back. The timer tries again `SYNC` later. Offline folders and pending uploads are unaffected: rclone keeps trying failed uploads itself.
 - **If the NAS can't be reached at login**, the mount waits up to 10 minutes and then retries every 30 seconds. Until it is up, the mount point is an empty folder.
 
 ### Undo
